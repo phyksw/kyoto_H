@@ -26,6 +26,10 @@ var LEFT = 3;
 var FULL = 4;
 var PING = 5;
 var JUMP = 6;
+var WATCH = 7;
+var SHOW_MS = 6e4;
+var isCue = (n) => Number.isInteger(n) && n >= 0 && n <= SHOW_MS;
+var showCue = (start, now = Date.now()) => ((now - start) % SHOW_MS + SHOW_MS) % SHOW_MS + 1;
 var isSlot = (id) => Number.isInteger(id) && id >= 0 && id < SCARVES.length;
 var isEmote = (v) => Number.isInteger(v) && v >= 0 && v < ACTIONS.length;
 var isPose = (v) => Array.isArray(v) && v.length === 3 && v.every(Number.isInteger) && v[0] >= -936e3 && v[0] <= 288e3 && v[1] >= -492e3 && v[1] <= 42e4 && v[2] >= 0 && v[2] < 3600;
@@ -45,8 +49,8 @@ var Room = class {
   save(ws, member) {
     ws.serializeAttachment?.(member);
   }
-  join(ws) {
-    const ids = /* @__PURE__ */ new Set(), poses = [];
+  join(ws, now = Date.now()) {
+    const ids = /* @__PURE__ */ new Set(), poses = [], watchers = [];
     for (const [other, m2] of this.members) {
       if (other.readyState !== 1) {
         this.leave(other);
@@ -54,6 +58,7 @@ var Room = class {
       }
       ids.add(m2.id);
       if (m2.pose) poses.push([m2.id, ...m2.pose]);
+      if (m2.pose && Number.isFinite(m2.since)) watchers.push([m2.id, showCue(m2.since, now)]);
     }
     const id = SCARVES.findIndex((_, i) => !ids.has(i));
     if (id < 0) {
@@ -61,10 +66,10 @@ var Room = class {
       ws.close(4001, "Room full");
       return;
     }
-    const m = { id, pose: null, budget: 22, at: Date.now(), lastAct: 0 };
+    const m = { id, pose: null, budget: 22, at: now, lastAct: 0 };
     this.members.set(ws, m);
     this.save(ws, m);
-    ws.send(JSON.stringify([JOIN, id, poses]));
+    ws.send(JSON.stringify(watchers.length ? [JOIN, id, poses, watchers] : [JOIN, id, poses]));
   }
   multicast(sender, packet) {
     const data = JSON.stringify(packet);
@@ -114,6 +119,9 @@ var Room = class {
     } else if (op === JUMP && m.pose && data.length === 0) {
       if (now - (m.lastJump ?? -Infinity) < 620) return;
       m.lastJump = now;
+    } else if (op === WATCH && m.pose && data.length === 1 && isCue(data[0])) {
+      if (Boolean(data[0]) === Number.isFinite(m.since)) return;
+      m.since = data[0] ? now - (data[0] - 1) : null;
     } else return reject();
     this.save(ws, m);
     this.multicast(ws, [op, m.id, ...data]);

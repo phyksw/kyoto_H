@@ -35,6 +35,9 @@ var showCue = (start, now = Date.now()) => ((now - start) % SHOW_MS + SHOW_MS) %
 var isSlot = (id) => Number.isInteger(id) && id >= 0 && id < SCARVES.length;
 var isEmote = (v) => Number.isInteger(v) && v >= 0 && v < ACTIONS.length;
 var isPose = (v) => Array.isArray(v) && v.length === 3 && v.every(Number.isInteger) && v[0] >= -936e3 && v[0] <= 288e3 && v[1] >= -492e3 && v[1] <= 42e4 && v[2] >= 0 && v[2] < 3600;
+function poseValues([x, z, yaw]) {
+  return { x: x / 100, z: z / 100, yaw: yaw * Math.PI / 1800 };
+}
 function roomURL(path) {
   const prefix = API + "/room/";
   const id = path.slice(prefix.length);
@@ -64,6 +67,45 @@ function advancedVisit(visit, age) {
   if (visit[0] !== 1 || visit[2]) return visit;
   const elapsed = Math.min(RIDE_MS, visit[1] + Math.max(0, Math.round(age)));
   return [1, elapsed, Number(elapsed === RIDE_MS)];
+}
+
+// src/blanket.js
+var MAT = 12;
+var FLARE = 13;
+var FLARE_MS = 7500;
+var isHeading = (n) => Number.isInteger(n) && n >= 0 && n < 3600;
+var isMat = (data) => Array.isArray(data) && data.length === 4 && isPose(data.slice(0, 3)) && Math.abs(data[3]) === 1 && Number.isInteger(data[3]);
+var matKey = (data) => data.slice(0, 3).join(",");
+function unpackMat(data) {
+  const { x: cx, z: cz, yaw } = poseValues(data);
+  const side = data[3];
+  return {
+    cx,
+    cz,
+    side,
+    yaw,
+    group: Math.abs((data[0] + data[1]) % 6),
+    x: cx + Math.cos(yaw) * side * 0.415,
+    z: cz + Math.sin(yaw) * side * 0.415
+  };
+}
+function seatsConflict(a, b) {
+  if (matKey(a) === matKey(b)) return a[3] === b[3];
+  const first = unpackMat(a), second = unpackMat(b);
+  const dx = first.cx - second.cx, dz = first.cz - second.cz;
+  const delta = first.yaw - second.yaw;
+  const along = Math.abs(Math.cos(delta)), across = Math.abs(Math.sin(delta));
+  const width = 1.264 * (1 + along) + 0.826 * across, height = 0.826 * (1 + along) + 1.264 * across;
+  for (const { yaw } of [first, second]) {
+    const co = Math.cos(yaw), sn = Math.sin(yaw);
+    if (Math.abs(dx * co + dz * sn) >= width || Math.abs(-dx * sn + dz * co) >= height) return false;
+  }
+  return true;
+}
+function occupies(pose, data) {
+  if (!isPose(pose) || !isMat(data)) return false;
+  const s = unpackMat(data);
+  return Math.hypot(pose[0] - s.x * 100, pose[1] - s.z * 100) < 3;
 }
 
 // src/star-seat.js
@@ -110,7 +152,7 @@ var Room = class {
     ws.serializeAttachment?.(member);
   }
   join(ws, now = Date.now()) {
-    const ids = /* @__PURE__ */ new Set(), poses = [], watchers = [], seated = [], visitors = [];
+    const ids = /* @__PURE__ */ new Set(), poses = [], watchers = [], seated = [], visitors = [], mats = [], flares = [];
     for (const [other, m2] of this.members) {
       if (other.readyState !== 1) {
         this.leave(other);
@@ -120,6 +162,9 @@ var Room = class {
       if (m2.pose) poses.push([m2.id, ...m2.pose]);
       if (m2.pose && Number.isFinite(m2.since)) watchers.push([m2.id, showCue(m2.since, now)]);
       if (m2.resting && atMat(m2.pose, m2.id)) seated.push(m2.id);
+      if (m2.mat && occupies(m2.pose, m2.mat)) mats.push([m2.id, ...m2.mat]);
+      if (m2.flare && now >= m2.firedAt && now - m2.firedAt < FLARE_MS)
+        flares.push([m2.id, ...m2.flare, Math.round(now - m2.firedAt)]);
       if (m2.visit && atDeparture(m2.pose, m2.visit[0]))
         visitors.push([m2.id, ...advancedVisit(m2.visit, now - m2.visitAt)]);
     }
@@ -133,10 +178,9 @@ var Room = class {
     this.members.set(ws, m);
     this.save(ws, m);
     const greeting = [JOIN, id, poses];
-    if (watchers.length || seated.length || visitors.length) greeting.push(watchers);
-    if (seated.length || visitors.length) greeting.push(seated);
-    if (visitors.length) greeting.push(visitors);
-    ws.send(JSON.stringify(greeting));
+    const extras = [watchers, seated, visitors, mats, flares];
+    while (extras.length && !extras.at(-1).length) extras.pop();
+    ws.send(JSON.stringify(greeting.concat(extras)));
   }
   multicast(sender, packet, garden = null) {
     const data = JSON.stringify(packet);
@@ -184,6 +228,10 @@ var Room = class {
     const [op, ...data] = packet;
     if (op === MOVE && isPose(data)) {
       m.pose = data;
+      if (m.mat && !occupies(data, m.mat)) {
+        m.mat = null;
+        this.multicast(ws, [MAT, m.id, 0]);
+      }
       if (m.visit && !atDeparture(m.pose, m.visit[0])) {
         m.visit = null;
         this.multicast(ws, [VISIT, m.id, 0]);
@@ -192,9 +240,42 @@ var Room = class {
         m.resting = false;
         this.multicast(ws, [REST, m.id, 0]);
       }
+    } else if (op === MAT && m.pose && (data.length === 1 && data[0] === 0 || isMat(data))) {
+      if (data.length === 1) {
+        if (!m.mat) return;
+        m.mat = null;
+      } else {
+        if (m.visit || m.resting || !occupies(m.pose, data)) return;
+        if (m.mat && m.mat.every((v, i) => v === data[i])) return;
+        for (const other of this.members.values()) {
+          if (other !== m && other.mat && seatsConflict(other.mat, data)) {
+            ws.send(JSON.stringify([MAT, m.id, 0]));
+            return;
+          }
+        }
+        m.mat = data;
+      }
+    } else if (op === FLARE && m.pose && data.length === 1 && isHeading(data[0])) {
+      if (m.visit || m.resting || Number.isFinite(m.since)) return;
+      const [x, z] = m.pose;
+      for (const other of this.members.values()) {
+        if (!other.flare) continue;
+        if ((other === m || Math.hypot(other.flare[0] - x, other.flare[1] - z) < 24e3) && now - other.firedAt < FLARE_MS) {
+          ws.send(JSON.stringify([FLARE, m.id, Math.max(1, Math.round(FLARE_MS - now + other.firedAt))]));
+          return;
+        }
+      }
+      const colour = (m.flare ? m.flare[3] + 1 : m.id) % 4;
+      m.firedAt = now;
+      m.flare = [x, z, data[0], colour];
+      this.save(ws, m);
+      const flash = [FLARE, m.id, ...m.flare, 0];
+      ws.send(JSON.stringify(flash));
+      this.multicast(ws, flash);
+      return;
     } else if (op === VISIT && m.pose && isVisit(data)) {
       if (data[0]) {
-        if (m.resting || Number.isFinite(m.since) || !atDeparture(m.pose, data[0])) return;
+        if (m.mat || m.resting || Number.isFinite(m.since) || !atDeparture(m.pose, data[0])) return;
         m.visit = data;
         m.visitAt = now;
       } else {
@@ -206,7 +287,7 @@ var Room = class {
       m.lastChime = now;
     } else if (op === REST && m.pose && data.length === 1 && (data[0] === 0 || data[0] === 1)) {
       if (Boolean(m.resting) === Boolean(data[0])) return;
-      if (data[0] && !atMat(m.pose, m.id)) return;
+      if (data[0] && (m.mat || m.visit || !atMat(m.pose, m.id))) return;
       m.resting = !!data[0];
     } else if (op === WISH && data.length === 0) {
       if (!m.resting || !atMat(m.pose, m.id)) return;

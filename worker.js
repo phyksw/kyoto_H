@@ -25,6 +25,7 @@ var ACT = 2;
 var LEFT = 3;
 var FULL = 4;
 var PING = 5;
+var JUMP = 6;
 var isSlot = (id) => Number.isInteger(id) && id >= 0 && id < SCARVES.length;
 var isEmote = (v) => Number.isInteger(v) && v >= 0 && v < ACTIONS.length;
 var isPose = (v) => Array.isArray(v) && v.length === 3 && v.every(Number.isInteger) && v[0] >= -936e3 && v[0] <= 288e3 && v[1] >= -492e3 && v[1] <= 42e4 && v[2] >= 0 && v[2] < 3600;
@@ -110,6 +111,9 @@ var Room = class {
     } else if (op === ACT && m.pose && data.length === 1 && isEmote(data[0])) {
       if (now - m.lastAct < 375) return;
       m.lastAct = now;
+    } else if (op === JUMP && m.pose && data.length === 0) {
+      if (now - (m.lastJump ?? -Infinity) < 620) return;
+      m.lastJump = now;
     } else return reject();
     this.save(ws, m);
     this.multicast(ws, [op, m.id, ...data]);

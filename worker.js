@@ -41,6 +41,31 @@ function roomURL(path) {
   return path.startsWith(prefix) && ROOM_KEY.test(id) ? id : "";
 }
 
+// src/trip-state.js
+var VISIT = 10;
+var CHIME = 11;
+var TRIPS = ["", "kurama", "bath", "uji", "ogura"];
+var RIDE_MS = 31500;
+var flag = (v) => v === 0 || v === 1;
+var isChime = (v) => Number.isInteger(v) && v >= 0 && v < 6;
+function isVisit(v) {
+  if (!Array.isArray(v) || !v.every(Number.isInteger)) return false;
+  const [code, x, z, yaw, seat] = v;
+  if (code === 0) return v.length === 1;
+  if (code === 1) return v.length === 3 && x >= 0 && x <= RIDE_MS && flag(z);
+  return v.length === 5 && code >= 2 && code < TRIPS.length && Math.abs(x) <= 700 && Math.abs(z) <= 800 && yaw >= 0 && yaw < 3600 && (seat === 0 || code === 2 && seat === 1);
+}
+function atDeparture(pose, code) {
+  if (!pose || !TRIPS[code]) return false;
+  const [x, z] = code < 3 ? [28100, -336580] : [-97936, 147140];
+  return Math.hypot(pose[0] - x, pose[1] - z) < 5e3;
+}
+function advancedVisit(visit, age) {
+  if (visit[0] !== 1 || visit[2]) return visit;
+  const elapsed = Math.min(RIDE_MS, visit[1] + Math.max(0, Math.round(age)));
+  return [1, elapsed, Number(elapsed === RIDE_MS)];
+}
+
 // src/star-seat.js
 var SKY_YAW = -50 * Math.PI / 180;
 var WISH_MS = 8400;
@@ -85,7 +110,7 @@ var Room = class {
     ws.serializeAttachment?.(member);
   }
   join(ws, now = Date.now()) {
-    const ids = /* @__PURE__ */ new Set(), poses = [], watchers = [], seated = [];
+    const ids = /* @__PURE__ */ new Set(), poses = [], watchers = [], seated = [], visitors = [];
     for (const [other, m2] of this.members) {
       if (other.readyState !== 1) {
         this.leave(other);
@@ -95,6 +120,8 @@ var Room = class {
       if (m2.pose) poses.push([m2.id, ...m2.pose]);
       if (m2.pose && Number.isFinite(m2.since)) watchers.push([m2.id, showCue(m2.since, now)]);
       if (m2.resting && atMat(m2.pose, m2.id)) seated.push(m2.id);
+      if (m2.visit && atDeparture(m2.pose, m2.visit[0]))
+        visitors.push([m2.id, ...advancedVisit(m2.visit, now - m2.visitAt)]);
     }
     const id = SCARVES.findIndex((_, i) => !ids.has(i));
     if (id < 0) {
@@ -106,14 +133,18 @@ var Room = class {
     this.members.set(ws, m);
     this.save(ws, m);
     const greeting = [JOIN, id, poses];
-    if (watchers.length || seated.length) greeting.push(watchers);
-    if (seated.length) greeting.push(seated);
+    if (watchers.length || seated.length || visitors.length) greeting.push(watchers);
+    if (seated.length || visitors.length) greeting.push(seated);
+    if (visitors.length) greeting.push(visitors);
     ws.send(JSON.stringify(greeting));
   }
   multicast(sender, packet, garden = null) {
     const data = JSON.stringify(packet);
+    const local = [ACT, JUMP, CHIME].includes(packet[0]);
+    const area = this.members.get(sender)?.visit?.[0];
     for (const [other, peer] of this.members) {
       if (other === sender || other.readyState !== 1) continue;
+      if (local && peer.visit?.[0] !== area) continue;
       if (garden !== null && garden !== atOrchard(peer.pose?.[1] / 100)) continue;
       try {
         if (other.bufferedAmount > 65536) other.close(4002, "Slow client");
@@ -153,10 +184,26 @@ var Room = class {
     const [op, ...data] = packet;
     if (op === MOVE && isPose(data)) {
       m.pose = data;
+      if (m.visit && !atDeparture(m.pose, m.visit[0])) {
+        m.visit = null;
+        this.multicast(ws, [VISIT, m.id, 0]);
+      }
       if (m.resting && !atMat(data, m.id)) {
         m.resting = false;
         this.multicast(ws, [REST, m.id, 0]);
       }
+    } else if (op === VISIT && m.pose && isVisit(data)) {
+      if (data[0]) {
+        if (m.resting || Number.isFinite(m.since) || !atDeparture(m.pose, data[0])) return;
+        m.visit = data;
+        m.visitAt = now;
+      } else {
+        if (!m.visit) return;
+        m.visit = null;
+      }
+    } else if (op === CHIME && m.pose && data.length === 1 && isChime(data[0])) {
+      if (m.visit?.[0] !== 4 || now - (m.lastChime ?? -Infinity) < 400) return;
+      m.lastChime = now;
     } else if (op === REST && m.pose && data.length === 1 && (data[0] === 0 || data[0] === 1)) {
       if (Boolean(m.resting) === Boolean(data[0])) return;
       if (data[0] && !atMat(m.pose, m.id)) return;
@@ -177,7 +224,7 @@ var Room = class {
       if (now - (m.lastJump ?? -Infinity) < 620) return;
       m.lastJump = now;
     } else if (op === WATCH && m.pose && data.length === 1 && isCue(data[0])) {
-      if (Boolean(data[0]) === Number.isFinite(m.since)) return;
+      if (m.visit || Boolean(data[0]) === Number.isFinite(m.since)) return;
       m.since = data[0] ? now - (data[0] - 1) : null;
     } else return reject();
     this.save(ws, m);

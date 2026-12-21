@@ -1,0 +1,32 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "kyoto-h",
+  "main": "worker.js",
+  "compatibility_date": "2026-05-15",
+  "workers_dev": true,
+  "assets": {
+    "directory": "./docs",
+    "run_worker_first": [
+      "/__kyoto/*"
+    ]
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "WALK_ROOMS",
+        "class_name": "WalkRoom"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "WalkRoom"
+      ]
+    }
+  ],
+  "observability": {
+    "enabled": false
+  }
+}

@@ -1,0 +1,164 @@
+// server/worker.js
+import { DurableObject } from "cloudflare:workers";
+
+// src/protocol.js
+var ACTIONS = ["끄덕이기", "고개 젓기", "부르르", "날개 인사", "깡충"];
+var SCARVES = [
+  ["살구", 15102295],
+  ["바다", 3837372],
+  ["민트", 4369542],
+  ["유자", 15971900],
+  ["장미", 14574232],
+  ["하늘", 5617115],
+  ["포도", 9003220],
+  ["단풍", 11878716],
+  ["나뭇잎", 8823616],
+  ["복숭아", 16227742],
+  ["쑥", 3639170],
+  ["남빛", 5400240]
+];
+var ROOM_KEY = /^[0-9a-f]{32}$/;
+var API = "/__kyoto/v1";
+var JOIN = 0;
+var MOVE = 1;
+var ACT = 2;
+var LEFT = 3;
+var FULL = 4;
+var PING = 5;
+var isSlot = (id) => Number.isInteger(id) && id >= 0 && id < SCARVES.length;
+var isEmote = (v) => Number.isInteger(v) && v >= 0 && v < ACTIONS.length;
+var isPose = (v) => Array.isArray(v) && v.length === 3 && v.every(Number.isInteger) && v[0] >= -936e3 && v[0] <= 288e3 && v[1] >= -492e3 && v[1] <= 42e4 && v[2] >= 0 && v[2] < 3600;
+function roomURL(path) {
+  const prefix = API + "/room/";
+  const id = path.slice(prefix.length);
+  return path.startsWith(prefix) && ROOM_KEY.test(id) ? id : "";
+}
+
+// server/room.js
+var Room = class {
+  members = /* @__PURE__ */ new Map();
+  restore(ws, member) {
+    if (!isSlot(member?.id)) return;
+    this.members.set(ws, member);
+  }
+  save(ws, member) {
+    ws.serializeAttachment?.(member);
+  }
+  join(ws) {
+    const ids = /* @__PURE__ */ new Set(), poses = [];
+    for (const [other, m2] of this.members) {
+      if (other.readyState !== 1) {
+        this.leave(other);
+        continue;
+      }
+      ids.add(m2.id);
+      if (m2.pose) poses.push([m2.id, ...m2.pose]);
+    }
+    const id = SCARVES.findIndex((_, i) => !ids.has(i));
+    if (id < 0) {
+      ws.send(JSON.stringify([FULL]));
+      ws.close(4001, "Room full");
+      return;
+    }
+    const m = { id, pose: null, budget: 22, at: Date.now(), lastAct: 0 };
+    this.members.set(ws, m);
+    this.save(ws, m);
+    ws.send(JSON.stringify([JOIN, id, poses]));
+  }
+  multicast(sender, packet) {
+    const data = JSON.stringify(packet);
+    for (const [other] of this.members) {
+      if (other === sender || other.readyState !== 1) continue;
+      try {
+        if (other.bufferedAmount > 65536) other.close(4002, "Slow client");
+        else other.send(data);
+      } catch {
+        this.leave(other);
+      }
+    }
+  }
+  leave(ws) {
+    const m = this.members.get(ws);
+    if (!m) return;
+    this.members.delete(ws);
+    if (m.pose) this.multicast(ws, [LEFT, m.id]);
+  }
+  receive(ws, raw, now = Date.now()) {
+    const m = this.members.get(ws);
+    if (!m) return;
+    const reject = () => {
+      this.leave(ws);
+      ws.close(4003, "Invalid packet");
+    };
+    m.budget = Math.min(22, m.budget + Math.max(0, now - m.at) * 0.016) - 1;
+    m.at = now;
+    if (m.budget < 0 || typeof raw !== "string" || raw.length > 80) return reject();
+    if (raw === "[" + PING + "]") {
+      ws.send(raw);
+      return;
+    }
+    let packet;
+    try {
+      packet = JSON.parse(raw);
+    } catch {
+      return reject();
+    }
+    if (!Array.isArray(packet)) return reject();
+    const [op, ...data] = packet;
+    if (op === MOVE && isPose(data)) {
+      m.pose = data;
+    } else if (op === ACT && m.pose && data.length === 1 && isEmote(data[0])) {
+      if (now - m.lastAct < 375) return;
+      m.lastAct = now;
+    } else return reject();
+    this.save(ws, m);
+    this.multicast(ws, [op, m.id, ...data]);
+  }
+};
+
+// server/worker.js
+var WalkRoom = class extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    this.room = new Room();
+    for (const ws of ctx.getWebSockets()) this.room.restore(ws, ws.deserializeAttachment());
+    ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("[5]", "[5]"));
+  }
+  fetch() {
+    const [client, server] = Object.values(new WebSocketPair());
+    this.ctx.acceptWebSocket(server);
+    this.room.join(server);
+    return new Response(null, { status: 101, webSocket: client });
+  }
+  webSocketMessage(ws, message) {
+    this.room.receive(ws, message);
+  }
+  webSocketClose(ws) {
+    this.room.leave(ws);
+    if (ws.readyState < 3) ws.close(1e3, "Goodbye");
+  }
+  webSocketError(ws) {
+    this.room.leave(ws);
+    if (ws.readyState < 2) ws.close(4e3, "Connection lost");
+  }
+};
+var worker_default = {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    if (request.method !== "GET") return new Response(null, { status: 405 });
+    if (url.pathname === API) {
+      return Response.json({ kyoto: 1 }, { headers: { "Cache-Control": "no-store" } });
+    }
+    const id = roomURL(url.pathname);
+    if (!id) return new Response(null, { status: 404 });
+    if (request.headers.get("Origin") !== url.origin) return new Response(null, { status: 403 });
+    if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket")
+      return new Response(null, { status: 426 });
+    const stub = env.WALK_ROOMS.get(env.WALK_ROOMS.idFromName(id));
+    return stub.fetch(request);
+  }
+};
+export {
+  WalkRoom,
+  worker_default as default
+};

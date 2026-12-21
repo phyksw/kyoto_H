@@ -27,6 +27,8 @@ var FULL = 4;
 var PING = 5;
 var JUMP = 6;
 var WATCH = 7;
+var REST = 8;
+var WISH = 9;
 var SHOW_MS = 6e4;
 var isCue = (n) => Number.isInteger(n) && n >= 0 && n <= SHOW_MS;
 var showCue = (start, now = Date.now()) => ((now - start) % SHOW_MS + SHOW_MS) % SHOW_MS + 1;
@@ -37,6 +39,30 @@ function roomURL(path) {
   const prefix = API + "/room/";
   const id = path.slice(prefix.length);
   return path.startsWith(prefix) && ROOM_KEY.test(id) ? id : "";
+}
+
+// src/star-seat.js
+var SKY_YAW = -50 * Math.PI / 180;
+var WISH_MS = 8400;
+var clearings = [
+  [171.1, -494.4],
+  [170.53, -487.95],
+  [171.38, -497.55],
+  [170.25, -484.77],
+  [171.66, -500.74],
+  [169.97, -481.6]
+];
+function matSeat(id = 0) {
+  const group = id >> 1;
+  const [cx, cz] = clearings[group];
+  const side = id % 2 ? 1 : -1;
+  const x = cx + Math.cos(SKY_YAW) * side * 0.415;
+  const z = cz + Math.sin(SKY_YAW) * side * 0.415;
+  return { x, z, cx, cz, side, group, yaw: SKY_YAW };
+}
+function atMat(pose, id) {
+  const s = matSeat(id);
+  return !!pose && Math.abs(pose[0] - Math.round(s.x * 100)) <= 2 && Math.abs(pose[1] - Math.round(s.z * 100)) <= 2;
 }
 
 // server/room.js
@@ -50,7 +76,7 @@ var Room = class {
     ws.serializeAttachment?.(member);
   }
   join(ws, now = Date.now()) {
-    const ids = /* @__PURE__ */ new Set(), poses = [], watchers = [];
+    const ids = /* @__PURE__ */ new Set(), poses = [], watchers = [], seated = [];
     for (const [other, m2] of this.members) {
       if (other.readyState !== 1) {
         this.leave(other);
@@ -59,6 +85,7 @@ var Room = class {
       ids.add(m2.id);
       if (m2.pose) poses.push([m2.id, ...m2.pose]);
       if (m2.pose && Number.isFinite(m2.since)) watchers.push([m2.id, showCue(m2.since, now)]);
+      if (m2.resting && atMat(m2.pose, m2.id)) seated.push(m2.id);
     }
     const id = SCARVES.findIndex((_, i) => !ids.has(i));
     if (id < 0) {
@@ -69,7 +96,10 @@ var Room = class {
     const m = { id, pose: null, budget: 22, at: now, lastAct: 0 };
     this.members.set(ws, m);
     this.save(ws, m);
-    ws.send(JSON.stringify(watchers.length ? [JOIN, id, poses, watchers] : [JOIN, id, poses]));
+    const greeting = [JOIN, id, poses];
+    if (watchers.length || seated.length) greeting.push(watchers);
+    if (seated.length) greeting.push(seated);
+    ws.send(JSON.stringify(greeting));
   }
   multicast(sender, packet) {
     const data = JSON.stringify(packet);
@@ -113,6 +143,19 @@ var Room = class {
     const [op, ...data] = packet;
     if (op === MOVE && isPose(data)) {
       m.pose = data;
+      if (m.resting && !atMat(data, m.id)) {
+        m.resting = false;
+        this.multicast(ws, [REST, m.id, 0]);
+      }
+    } else if (op === REST && m.pose && data.length === 1 && (data[0] === 0 || data[0] === 1)) {
+      if (Boolean(m.resting) === Boolean(data[0])) return;
+      if (data[0] && !atMat(m.pose, m.id)) return;
+      m.resting = !!data[0];
+    } else if (op === WISH && data.length === 0) {
+      if (!m.resting || !atMat(m.pose, m.id)) return;
+      for (const peer of this.members.values())
+        if (now - (peer.lastWish ?? -Infinity) < WISH_MS - 100) return;
+      m.lastWish = now;
     } else if (op === ACT && m.pose && data.length === 1 && isEmote(data[0])) {
       if (now - m.lastAct < 375) return;
       m.lastAct = now;

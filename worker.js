@@ -52,16 +52,25 @@ var clearings = [
   [171.66, -500.74],
   [169.97, -481.6]
 ];
-function matSeat(id = 0) {
+var orchard = [
+  [-746.84, -3131.42],
+  [-747.22, -3136.25],
+  [-746.49, -3126.72],
+  [-747.38, -3141.02],
+  [-746.24, -3122.07],
+  [-745.92, -3117.26]
+];
+var atOrchard = (z) => z < -3100 && z > -3170;
+function matSeat(id = 0, picnic = false) {
   const group = id >> 1;
-  const [cx, cz] = clearings[group];
+  const [cx, cz] = (picnic ? orchard : clearings)[group];
   const side = id % 2 ? 1 : -1;
   const x = cx + Math.cos(SKY_YAW) * side * 0.415;
   const z = cz + Math.sin(SKY_YAW) * side * 0.415;
   return { x, z, cx, cz, side, group, yaw: SKY_YAW };
 }
 function atMat(pose, id) {
-  const s = matSeat(id);
+  const s = matSeat(id, atOrchard(pose?.[1] / 100));
   return !!pose && Math.abs(pose[0] - Math.round(s.x * 100)) <= 2 && Math.abs(pose[1] - Math.round(s.z * 100)) <= 2;
 }
 
@@ -101,10 +110,11 @@ var Room = class {
     if (seated.length) greeting.push(seated);
     ws.send(JSON.stringify(greeting));
   }
-  multicast(sender, packet) {
+  multicast(sender, packet, garden = null) {
     const data = JSON.stringify(packet);
-    for (const [other] of this.members) {
+    for (const [other, peer] of this.members) {
       if (other === sender || other.readyState !== 1) continue;
+      if (garden !== null && garden !== atOrchard(peer.pose?.[1] / 100)) continue;
       try {
         if (other.bufferedAmount > 65536) other.close(4002, "Slow client");
         else other.send(data);
@@ -153,9 +163,13 @@ var Room = class {
       m.resting = !!data[0];
     } else if (op === WISH && data.length === 0) {
       if (!m.resting || !atMat(m.pose, m.id)) return;
-      for (const peer of this.members.values())
-        if (now - (peer.lastWish ?? -Infinity) < WISH_MS - 100) return;
-      m.lastWish = now;
+      const garden = atOrchard(m.pose[1] / 100);
+      const field = garden ? "lastPetals" : "lastWish";
+      for (const peer of this.members.values()) if (now - (peer[field] ?? -Infinity) < WISH_MS - 100) return;
+      m[field] = now;
+      this.save(ws, m);
+      this.multicast(ws, [WISH, m.id], garden);
+      return;
     } else if (op === ACT && m.pose && data.length === 1 && isEmote(data[0])) {
       if (now - m.lastAct < 375) return;
       m.lastAct = now;

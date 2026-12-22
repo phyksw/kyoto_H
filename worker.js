@@ -37,8 +37,8 @@ var showCue = (start, now = Date.now()) => ((now - start) % SHOW_MS + SHOW_MS) %
 var isSlot = (id) => Number.isInteger(id) && id >= 0 && id < SCARVES.length;
 var isEmote = (v) => Number.isInteger(v) && v >= 0 && v < ACTIONS.length;
 var isPose = (v) => Array.isArray(v) && v.length === 3 && v.every(Number.isInteger) && v[0] >= -936e3 && v[0] <= 288e3 && v[1] >= -492e3 && v[1] <= 42e4 && v[2] >= 0 && v[2] < 3600;
-function poseValues([x, z, yaw]) {
-  return { x: x / 100, z: z / 100, yaw: yaw * Math.PI / 1800 };
+function poseValues([x, z, yaw2]) {
+  return { x: x / 100, z: z / 100, yaw: yaw2 * Math.PI / 1800 };
 }
 function roomURL(path) {
   const prefix = API + "/room/";
@@ -63,6 +63,40 @@ var SNACKS = [
 ];
 var isSnack = (n) => Number.isInteger(n) && n >= 0 && n < SNACKS.length;
 var isOrnament = (n) => Number.isInteger(n) && n >= 0 && n <= CHANCES.length;
+
+// src/tribute-state.js
+var OFFER = 17;
+var BOW_MS = 6900;
+var KEEP_MS = 8 * 60 * 1e3;
+var FADE_MS = 90 * 1e3;
+var STONES = { x: -850.55, z: -3354.62, yaw: 0.276, offset: 1.743, turn: 0.053 };
+var yaw = STONES.yaw - STONES.turn;
+var c = Math.cos(yaw);
+var s = Math.sin(yaw);
+var POEM = {
+  x: STONES.x - Math.cos(STONES.yaw) * STONES.offset,
+  z: STONES.z - Math.sin(STONES.yaw) * STONES.offset,
+  yaw
+};
+function inCourtyard(p) {
+  const dx = p.x - POEM.x, dz = p.z - POEM.z;
+  const u = dx * c + dz * s, v = dz * c - dx * s;
+  return Math.abs(u) <= 2.6 && v >= 1.13 && v <= 6.45;
+}
+function canOffer(pose) {
+  return pose && inCourtyard({ x: pose[0] / 100, z: pose[1] / 100 });
+}
+var places = [0, 0.714, -0.714, 0.238, 0.952, -0.952, -0.238, 0.476, -0.476];
+var CAPACITY = 2 * places.length;
+var fresh = (rows, now) => rows.filter(([, at]) => now - at < KEEP_MS);
+function spare(rows, now) {
+  const occupied = new Set(rows.filter(([, at]) => now - at < BOW_MS - 700).map(([slot]) => slot % 3));
+  const filled = new Set(rows.map(([k]) => k));
+  for (let k = 0; k < CAPACITY; k++) if (!filled.has(k) && !occupied.has(k % 3)) return k;
+  if (filled.size === CAPACITY) return rows.find(([k]) => !occupied.has(k % 3))?.[0] ?? -1;
+  return -1;
+}
+var flowersFor = (rows, now) => rows.map(([k, at, actor]) => [k, Math.max(0, Math.round(now - at)), now - at < BOW_MS ? actor : -1]);
 
 // src/swim-state.js
 var SWIM = 16;
@@ -93,8 +127,8 @@ function shores(z) {
   if (!(z >= -891 && z <= -444 || z >= -405 && z <= -262)) return null;
   let i = 1;
   while (z > profile[i][0]) i++;
-  const [s, l, r] = profile[i - 1], [end, ll, rr] = profile[i];
-  const u = (z - s) / (end - s);
+  const [s2, l, r] = profile[i - 1], [end, ll, rr] = profile[i];
+  const u = (z - s2) / (end - s2);
   return { left: l + u * (ll - l), right: r + u * (rr - r) };
 }
 function inWater(x, z, margin = 0) {
@@ -123,10 +157,10 @@ var flag = (v) => v === 0 || v === 1;
 var isChime = (v) => Number.isInteger(v) && v >= 0 && v < 6;
 function isVisit(v) {
   if (!Array.isArray(v) || !v.every(Number.isInteger)) return false;
-  const [code, x, z, yaw, seat] = v;
+  const [code, x, z, yaw2, seat] = v;
   if (code === 0) return v.length === 1;
   if (code === 1) return v.length === 3 && x >= 0 && x <= RIDE_MS && flag(z);
-  return v.length === 5 && code >= 2 && code < TRIPS.length && Math.abs(x) <= 700 && Math.abs(z) <= 800 && yaw >= 0 && yaw < 3600 && (seat === 0 || code === 2 && seat === 1);
+  return v.length === 5 && code >= 2 && code < TRIPS.length && Math.abs(x) <= 700 && Math.abs(z) <= 800 && yaw2 >= 0 && yaw2 < 3600 && (seat === 0 || code === 2 && seat === 1);
 }
 function atDeparture(pose, code) {
   if (!pose || !Number.isInteger(code) || code <= 0 || code >= departures.length) return false;
@@ -147,16 +181,16 @@ var isHeading = (n) => Number.isInteger(n) && n >= 0 && n < 3600;
 var isMat = (data) => Array.isArray(data) && data.length === 4 && isPose(data.slice(0, 3)) && Math.abs(data[3]) === 1 && Number.isInteger(data[3]);
 var matKey = (data) => data.slice(0, 3).join(",");
 function unpackMat(data) {
-  const { x: cx, z: cz, yaw } = poseValues(data);
+  const { x: cx, z: cz, yaw: yaw2 } = poseValues(data);
   const side = data[3];
   return {
     cx,
     cz,
     side,
-    yaw,
+    yaw: yaw2,
     group: Math.abs((data[0] + data[1]) % 6),
-    x: cx + Math.cos(yaw) * side * 0.415,
-    z: cz + Math.sin(yaw) * side * 0.415
+    x: cx + Math.cos(yaw2) * side * 0.415,
+    z: cz + Math.sin(yaw2) * side * 0.415
   };
 }
 function seatsConflict(a, b) {
@@ -166,16 +200,16 @@ function seatsConflict(a, b) {
   const delta = first.yaw - second.yaw;
   const along = Math.abs(Math.cos(delta)), across = Math.abs(Math.sin(delta));
   const width = 1.264 * (1 + along) + 0.826 * across, height = 0.826 * (1 + along) + 1.264 * across;
-  for (const { yaw } of [first, second]) {
-    const co = Math.cos(yaw), sn = Math.sin(yaw);
+  for (const { yaw: yaw2 } of [first, second]) {
+    const co = Math.cos(yaw2), sn = Math.sin(yaw2);
     if (Math.abs(dx * co + dz * sn) >= width || Math.abs(-dx * sn + dz * co) >= height) return false;
   }
   return true;
 }
 function occupies(pose, data) {
   if (!isPose(pose) || !isMat(data)) return false;
-  const s = unpackMat(data);
-  return Math.hypot(pose[0] - s.x * 100, pose[1] - s.z * 100) < 3;
+  const s2 = unpackMat(data);
+  return Math.hypot(pose[0] - s2.x * 100, pose[1] - s2.z * 100) < 3;
 }
 
 // src/star-seat.js
@@ -207,18 +241,23 @@ function matSeat(id = 0, picnic = false) {
   return { x, z, cx, cz, side, group, yaw: SKY_YAW };
 }
 function atMat(pose, id) {
-  const s = matSeat(id, atOrchard(pose?.[1] / 100));
-  return !!pose && Math.abs(pose[0] - Math.round(s.x * 100)) <= 2 && Math.abs(pose[1] - Math.round(s.z * 100)) <= 2;
+  const s2 = matSeat(id, atOrchard(pose?.[1] / 100));
+  return !!pose && Math.abs(pose[0] - Math.round(s2.x * 100)) <= 2 && Math.abs(pose[1] - Math.round(s2.z * 100)) <= 2;
 }
 
 // server/room.js
 var Room = class {
   members = /* @__PURE__ */ new Map();
+  blooms = [];
   restore(ws, member) {
     if (!isSlot(member?.id)) return;
     this.members.set(ws, member);
+    if (member.blooms?.length && member.blooms.at(-1)[1] > (this.blooms.at(-1)?.[1] ?? -Infinity))
+      this.blooms = member.blooms;
   }
   save(ws, member) {
+    if (this.blooms.length) member.blooms = this.blooms;
+    else delete member.blooms;
     ws.serializeAttachment?.(member);
   }
   join(ws, now = Date.now()) {
@@ -246,11 +285,21 @@ var Room = class {
       ws.close(4001, "Room full");
       return;
     }
+    this.blooms = fresh(this.blooms, now);
     const m = { id, pose: null, budget: 22, at: now, lastAct: 0 };
     this.members.set(ws, m);
     this.save(ws, m);
     const greeting = [JOIN, id, poses];
-    const extras = [watchers, seated, visitors, mats, flares, ornaments, swimmers];
+    const extras = [
+      watchers,
+      seated,
+      visitors,
+      mats,
+      flares,
+      ornaments,
+      swimmers,
+      flowersFor(this.blooms, now)
+    ];
     while (extras.length && !extras.at(-1).length) extras.pop();
     ws.send(JSON.stringify(greeting.concat(extras)));
   }
@@ -274,6 +323,11 @@ var Room = class {
     const m = this.members.get(ws);
     if (!m) return;
     this.members.delete(ws);
+    if (!this.members.size) this.blooms = [];
+    else if (this.blooms.some((row) => row[2] === m.id)) {
+      for (const row of this.blooms) if (row[2] === m.id) row[2] = -1;
+      for (const [other, peer] of this.members) this.save(other, peer);
+    }
     if (m.pose) this.multicast(ws, [LEFT, m.id]);
   }
   receive(ws, raw, now = Date.now()) {
@@ -298,6 +352,22 @@ var Room = class {
     }
     if (!Array.isArray(packet)) return reject();
     const [op, ...data] = packet;
+    if (this.blooms.length && now - this.blooms[0][1] >= KEEP_MS) this.blooms = fresh(this.blooms, now);
+    if (op === OFFER && data.length === 0) {
+      const blocked = !canOffer(m.pose) || m.swim || m.visit || m.mat || m.resting || Number.isFinite(m.since) || now - (m.lastOffer ?? -Infinity) < BOW_MS - 170;
+      const k = blocked ? -1 : spare(this.blooms, now);
+      if (k < 0) {
+        ws.send(JSON.stringify([OFFER, m.id]));
+        return;
+      }
+      m.lastOffer = now;
+      this.blooms = this.blooms.filter(([slot]) => slot !== k);
+      for (const row of this.blooms) if (now - row[1] >= BOW_MS) row[2] = -1;
+      this.blooms.push([k, now, m.id]);
+      for (const [other, peer] of this.members) this.save(other, peer);
+      this.multicast(null, [OFFER, m.id, k]);
+      return;
+    }
     if (op === MOVE && isPose(data)) {
       m.pose = data;
       if (m.swim && !validSwimmer(data, m.swim)) {

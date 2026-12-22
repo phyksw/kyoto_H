@@ -110,7 +110,14 @@ function validSwimmer(pose, stroke) {
 // src/trip-state.js
 var VISIT = 10;
 var CHIME = 11;
-var TRIPS = ["", "kurama", "bath", "uji", "ogura"];
+var TRIPS = ["", "kurama", "bath", "uji", "ogura", "mina", "tower"];
+var stations = {
+  demachi: [28100, -336580, 5e3],
+  kyoto: [-97936, 147140, 5e3],
+  capsule: [-9100, -87305, 1580],
+  matcha: [-101120, 141133, 1480]
+};
+var departures = [null, "demachi", "demachi", "kyoto", "kyoto", "capsule", "matcha"];
 var RIDE_MS = 31500;
 var flag = (v) => v === 0 || v === 1;
 var isChime = (v) => Number.isInteger(v) && v >= 0 && v < 6;
@@ -122,9 +129,9 @@ function isVisit(v) {
   return v.length === 5 && code >= 2 && code < TRIPS.length && Math.abs(x) <= 700 && Math.abs(z) <= 800 && yaw >= 0 && yaw < 3600 && (seat === 0 || code === 2 && seat === 1);
 }
 function atDeparture(pose, code) {
-  if (!pose || !TRIPS[code]) return false;
-  const [x, z] = code < 3 ? [28100, -336580] : [-97936, 147140];
-  return Math.hypot(pose[0] - x, pose[1] - z) < 5e3;
+  if (!pose || !Number.isInteger(code) || code <= 0 || code >= departures.length) return false;
+  const [x, z, radius] = stations[departures[code]];
+  return Math.hypot(pose[0] - x, pose[1] - z) < radius;
 }
 function advancedVisit(visit, age) {
   if (visit[0] !== 1 || visit[2]) return visit;

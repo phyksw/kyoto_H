@@ -64,6 +64,49 @@ var SNACKS = [
 var isSnack = (n) => Number.isInteger(n) && n >= 0 && n < SNACKS.length;
 var isOrnament = (n) => Number.isInteger(n) && n >= 0 && n <= CHANCES.length;
 
+// src/swim-state.js
+var SWIM = 16;
+var profile = [
+  [-891, 151.13, 186.58],
+  [-858.5, 151.48, 187.05],
+  [-787.5, 149.41, 187.4],
+  [-747.5, 148.24, 186.71],
+  [-657.5, 145.55, 182.28],
+  [-579.5, 141.41, 175.89],
+  [-554.5, 138.37, 173.84],
+  [-444, 124.95, 164.03],
+  [-405, 118.98, 157.94],
+  [-385.5, 114.73, 152.95],
+  [-336.5, 104.03, 138.93],
+  [-335.5, 103.7, 138.58],
+  [-325.5, 100.33, 132.58],
+  [-313.5, 96.3, 130.22],
+  [-303, 92.76, 126.44],
+  [-298, 90.74, 124.69],
+  [-296.5, 90.14, 124.6],
+  [-294.5, 89.33, 125.42],
+  [-294, 89.13, 125.39],
+  [-270.5, 79.65, 116.66],
+  [-262, 76.22, 112.94]
+];
+function shores(z) {
+  if (!(z >= -891 && z <= -444 || z >= -405 && z <= -262)) return null;
+  let i = 1;
+  while (z > profile[i][0]) i++;
+  const [s, l, r] = profile[i - 1], [end, ll, rr] = profile[i];
+  const u = (z - s) / (end - s);
+  return { left: l + u * (ll - l), right: r + u * (rr - r) };
+}
+function inWater(x, z, margin = 0) {
+  if (x < 75 || x > 189 || z < -891 || z > -262) return false;
+  const b = shores(z);
+  return !!b && x >= b.left + margin && x <= b.right - margin;
+}
+var isStroke = (n) => n === 0 || n === 1 || n === 2;
+function validSwimmer(pose, stroke) {
+  return isStroke(stroke) && !!pose && (!stroke || inWater(pose[0] / 100, pose[1] / 100, -0.022));
+}
+
 // src/trip-state.js
 var VISIT = 10;
 var CHIME = 11;
@@ -172,7 +215,7 @@ var Room = class {
     ws.serializeAttachment?.(member);
   }
   join(ws, now = Date.now()) {
-    const ids = /* @__PURE__ */ new Set(), poses = [], watchers = [], seated = [], visitors = [], mats = [], flares = [], ornaments = [];
+    const ids = /* @__PURE__ */ new Set(), poses = [], watchers = [], seated = [], visitors = [], mats = [], flares = [], ornaments = [], swimmers = [];
     for (const [other, m2] of this.members) {
       if (other.readyState !== 1) {
         this.leave(other);
@@ -180,6 +223,7 @@ var Room = class {
       }
       ids.add(m2.id);
       if (m2.pose) poses.push([m2.id, ...m2.pose]);
+      if (m2.swim && validSwimmer(m2.pose, m2.swim)) swimmers.push([m2.id, m2.swim]);
       if (m2.pose && m2.worn && isOrnament(m2.worn)) ornaments.push([m2.id, m2.worn]);
       if (m2.pose && Number.isFinite(m2.since)) watchers.push([m2.id, showCue(m2.since, now)]);
       if (m2.resting && atMat(m2.pose, m2.id)) seated.push(m2.id);
@@ -199,7 +243,7 @@ var Room = class {
     this.members.set(ws, m);
     this.save(ws, m);
     const greeting = [JOIN, id, poses];
-    const extras = [watchers, seated, visitors, mats, flares, ornaments];
+    const extras = [watchers, seated, visitors, mats, flares, ornaments, swimmers];
     while (extras.length && !extras.at(-1).length) extras.pop();
     ws.send(JSON.stringify(greeting.concat(extras)));
   }
@@ -249,6 +293,10 @@ var Room = class {
     const [op, ...data] = packet;
     if (op === MOVE && isPose(data)) {
       m.pose = data;
+      if (m.swim && !validSwimmer(data, m.swim)) {
+        m.swim = 0;
+        this.multicast(ws, [SWIM, m.id, 0]);
+      }
       if (m.mat && !occupies(data, m.mat)) {
         m.mat = null;
         this.multicast(ws, [MAT, m.id, 0]);
@@ -266,7 +314,7 @@ var Room = class {
         if (!m.mat) return;
         m.mat = null;
       } else {
-        if (m.visit || m.resting || !occupies(m.pose, data)) return;
+        if (m.visit || m.resting || m.swim || !occupies(m.pose, data)) return;
         if (m.mat && m.mat.every((v, i) => v === data[i])) return;
         for (const other of this.members.values()) {
           if (other !== m && other.mat && seatsConflict(other.mat, data)) {
@@ -319,6 +367,10 @@ var Room = class {
       this.save(ws, m);
       this.multicast(ws, [WISH, m.id], garden);
       return;
+    } else if (op === SWIM && m.pose && data.length === 1 && isStroke(data[0])) {
+      if ((m.swim || 0) === data[0] || !validSwimmer(m.pose, data[0])) return;
+      if (data[0] && (m.mat || m.visit || m.resting)) return;
+      m.swim = data[0];
     } else if (op === WEAR && m.pose && data.length === 1 && isOrnament(data[0])) {
       if ((m.worn || 0) === data[0]) return;
       m.worn = data[0];

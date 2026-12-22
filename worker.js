@@ -30,6 +30,8 @@ var WATCH = 7;
 var REST = 8;
 var WISH = 9;
 var SHOW_MS = 6e4;
+var WEAR = 14;
+var TASTE = 15;
 var isCue = (n) => Number.isInteger(n) && n >= 0 && n <= SHOW_MS;
 var showCue = (start, now = Date.now()) => ((now - start) % SHOW_MS + SHOW_MS) % SHOW_MS + 1;
 var isSlot = (id) => Number.isInteger(id) && id >= 0 && id < SCARVES.length;
@@ -43,6 +45,24 @@ function roomURL(path) {
   const id = path.slice(prefix.length);
   return path.startsWith(prefix) && ROOM_KEY.test(id) ? id : "";
 }
+
+// src/bag-store.js
+var CHANCES = [30, 24, 18, 15, 10, 3];
+var SNACKS = [
+  ...Array.from({ length: 10 }, (_, i) => ({
+    type: "yatai",
+    variant: i,
+    place: "야사카 여름 노점",
+    name: i % 2 ? ["딸기", "유자", "멜론", "포도", "소다"][i % 5] + " 빙수" : "초코바나나"
+  })),
+  { type: "matcha", variant: 4, name: "말차 소프트", place: "교토타워 건너편" },
+  { type: "tenkaippin", variant: 2, name: "고테리 라멘", place: "텐카잇핀 하치조구치점" },
+  { type: "parfait", variant: 1, name: "말차 파르페", place: "우지 말차 정원" },
+  { type: "coffee", variant: 0, name: "아이스 라테", place: "산조대교 카페" },
+  { type: "cake", variant: 0, name: "런던야키", place: "신쿄고쿠 상점가" }
+];
+var isSnack = (n) => Number.isInteger(n) && n >= 0 && n < SNACKS.length;
+var isOrnament = (n) => Number.isInteger(n) && n >= 0 && n <= CHANCES.length;
 
 // src/trip-state.js
 var VISIT = 10;
@@ -152,7 +172,7 @@ var Room = class {
     ws.serializeAttachment?.(member);
   }
   join(ws, now = Date.now()) {
-    const ids = /* @__PURE__ */ new Set(), poses = [], watchers = [], seated = [], visitors = [], mats = [], flares = [];
+    const ids = /* @__PURE__ */ new Set(), poses = [], watchers = [], seated = [], visitors = [], mats = [], flares = [], ornaments = [];
     for (const [other, m2] of this.members) {
       if (other.readyState !== 1) {
         this.leave(other);
@@ -160,6 +180,7 @@ var Room = class {
       }
       ids.add(m2.id);
       if (m2.pose) poses.push([m2.id, ...m2.pose]);
+      if (m2.pose && m2.worn && isOrnament(m2.worn)) ornaments.push([m2.id, m2.worn]);
       if (m2.pose && Number.isFinite(m2.since)) watchers.push([m2.id, showCue(m2.since, now)]);
       if (m2.resting && atMat(m2.pose, m2.id)) seated.push(m2.id);
       if (m2.mat && occupies(m2.pose, m2.mat)) mats.push([m2.id, ...m2.mat]);
@@ -178,13 +199,13 @@ var Room = class {
     this.members.set(ws, m);
     this.save(ws, m);
     const greeting = [JOIN, id, poses];
-    const extras = [watchers, seated, visitors, mats, flares];
+    const extras = [watchers, seated, visitors, mats, flares, ornaments];
     while (extras.length && !extras.at(-1).length) extras.pop();
     ws.send(JSON.stringify(greeting.concat(extras)));
   }
   multicast(sender, packet, garden = null) {
     const data = JSON.stringify(packet);
-    const local = [ACT, JUMP, CHIME].includes(packet[0]);
+    const local = [ACT, JUMP, CHIME, TASTE].includes(packet[0]);
     const area = this.members.get(sender)?.visit?.[0];
     for (const [other, peer] of this.members) {
       if (other === sender || other.readyState !== 1) continue;
@@ -298,6 +319,12 @@ var Room = class {
       this.save(ws, m);
       this.multicast(ws, [WISH, m.id], garden);
       return;
+    } else if (op === WEAR && m.pose && data.length === 1 && isOrnament(data[0])) {
+      if ((m.worn || 0) === data[0]) return;
+      m.worn = data[0];
+    } else if (op === TASTE && m.pose && data.length === 1 && isSnack(data[0])) {
+      if (now - (m.lastTaste ?? -Infinity) < 550) return;
+      m.lastTaste = now;
     } else if (op === ACT && m.pose && data.length === 1 && isEmote(data[0])) {
       if (now - m.lastAct < 375) return;
       m.lastAct = now;
